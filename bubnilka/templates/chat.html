@@ -1,0 +1,350 @@
+{% extends "base.html" %}
+
+{% block title %}Чаты - Бубнилка{% endblock %}
+
+{% block extra_css %}
+<style>
+    /* Дополнительные стили для чата */
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="chat-layout">
+    <!-- Левая панель: список чатов -->
+    <aside class="chat-sidebar">
+        <div class="sidebar-header">
+            <h2>🫧 Бубнилка</h2>
+            <button id="logoutBtn" class="btn btn-logout" title="Выйти">🚪</button>
+        </div>
+        
+        <div class="new-chat-section">
+            <input type="email" id="newChatEmail" placeholder="Email собеседника" class="input-new-chat">
+            <button id="createChatBtn" class="btn btn-primary">+</button>
+        </div>
+        
+        <div class="chats-list" id="chatsList">
+            <!-- Чаты будут загружены через JS -->
+            <div class="loading">Загрузка чатов...</div>
+        </div>
+        
+        <div class="current-user">
+            <span class="user-name">{{ current_user.display_name }}</span>
+            <span class="user-status {% if current_user.is_online %}online{% else %}offline{% endif %}">
+                {% if current_user.is_online %}● Онлайн{% else %}○ Офлайн{% endif %}
+            </span>
+        </div>
+    </aside>
+    
+    <!-- Правая панель: сообщения -->
+    <main class="chat-main">
+        <div id="noChatSelected" class="no-chat-selected">
+            <div class="empty-state">
+                <span class="empty-icon">💬</span>
+                <h3>Выберите чат или создайте новый</h3>
+                <p>Введите email собеседника и нажмите +</p>
+            </div>
+        </div>
+        
+        <div id="chatWindow" class="chat-window" style="display: none;">
+            <div class="chat-header">
+                <div class="chat-user-info">
+                    <span id="chatUserName" class="chat-user-name"></span>
+                    <span id="chatUserStatus" class="chat-user-status"></span>
+                </div>
+            </div>
+            
+            <div class="messages-container" id="messagesContainer">
+                <!-- Сообщения будут загружены через JS -->
+            </div>
+            
+            <div class="typing-indicator" id="typingIndicator" style="display: none;">
+                <span id="typingUserName"></span> печатает...
+            </div>
+            
+            <form class="message-form" id="messageForm">
+                <input type="text" id="messageInput" placeholder="Напишите сообщение..." autocomplete="off">
+                <button type="submit" class="btn btn-send">➤</button>
+            </form>
+        </div>
+    </main>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
+<script>
+// Глобальные переменные
+let socket;
+let currentChatId = null;
+let currentChatUserId = null;
+let typingTimeout = null;
+
+// Подключение к Socket.IO
+function connectSocket() {
+    socket = io();
+    
+    socket.on('connect', () => {
+        console.log('Connected to Socket.IO');
+    });
+    
+    socket.on('new_message', (data) => {
+        if (data.chat_id === currentChatId) {
+            appendMessage(data);
+            scrollToBottom();
+        }
+        updateChatLastMessage(data.chat_id, data);
+    });
+    
+    socket.on('user_typing', (data) => {
+        if (data.chat_id === currentChatId && data.user_id !== {{ current_user.id }}) {
+            const indicator = document.getElementById('typingIndicator');
+            const userName = document.getElementById('typingUserName');
+            if (data.is_typing) {
+                userName.textContent = data.user.display_name;
+                indicator.style.display = 'block';
+            } else {
+                indicator.style.display = 'none';
+            }
+        }
+    });
+    
+    socket.on('user_joined', (data) => {
+        console.log('User joined:', data.user);
+    });
+}
+
+// Загрузка списка чатов
+async function loadChats() {
+    try {
+        const response = await fetch('/api/chats');
+        const chats = await response.json();
+        
+        const chatsList = document.getElementById('chatsList');
+        
+        if (chats.length === 0) {
+            chatsList.innerHTML = '<div class="empty-chats">Нет активных чатов</div>';
+            return;
+        }
+        
+        chatsList.innerHTML = '';
+        chats.forEach(chatData => {
+            const chatEl = createChatElement(chatData);
+            chatsList.appendChild(chatEl);
+        });
+    } catch (error) {
+        console.error('Error loading chats:', error);
+        document.getElementById('chatsList').innerHTML = 'Ошибка загрузки чатов';
+    }
+}
+
+// Создание элемента чата
+function createChatElement(chatData) {
+    const div = document.createElement('div');
+    div.className = 'chat-item';
+    div.dataset.chatId = chatData.chat.id;
+    div.dataset.userId = chatData.other_user.id;
+    div.onclick = () => selectChat(chatData);
+    
+    const lastMessageText = chatData.last_message 
+        ? (chatData.last_message.sender_id === {{ current_user.id }} 
+            ? 'Вы: ' + chatData.last_message.text 
+            : chatData.last_message.text)
+        : 'Нет сообщений';
+    
+    const timeStr = chatData.last_message 
+        ? new Date(chatData.last_message.sent_at).toLocaleTimeString('ru-RU', {hour: '2-digit', minute:'2-digit'})
+        : '';
+    
+    div.innerHTML = `
+        <div class="chat-avatar">${chatData.other_user.display_name[0].toUpperCase()}</div>
+        <div class="chat-info">
+            <div class="chat-top">
+                <span class="chat-name">${chatData.other_user.display_name}</span>
+                <span class="chat-time">${timeStr}</span>
+            </div>
+            <div class="chat-preview">
+                <span class="${chatData.other_user.is_online ? 'status-dot online' : 'status-dot'}"></span>
+                <span class="chat-last-message">${lastMessageText}</span>
+            </div>
+        </div>
+    `;
+    
+    return div;
+}
+
+// Обновление последнего сообщения в списке
+function updateChatLastMessage(chatId, message) {
+    const chatItem = document.querySelector(`[data-chat-id="${chatId}"]`);
+    if (!chatItem) return;
+    
+    const preview = chatItem.querySelector('.chat-last-message');
+    const timeEl = chatItem.querySelector('.chat-time');
+    
+    const text = message.sender_id === {{ current_user.id }} 
+        ? 'Вы: ' + message.text 
+        : message.text;
+    
+    preview.textContent = text;
+    timeEl.textContent = new Date(message.sent_at).toLocaleTimeString('ru-RU', {hour: '2-digit', minute:'2-digit'});
+    
+    // Переместить чат наверх
+    const chatsList = document.getElementById('chatsList');
+    chatsList.insertBefore(chatItem, chatsList.firstChild);
+}
+
+// Выбор чата
+async function selectChat(chatData) {
+    currentChatId = chatData.chat.id;
+    currentChatUserId = chatData.other_user.id;
+    
+    // Обновляем UI
+    document.querySelectorAll('.chat-item').forEach(el => el.classList.remove('active'));
+    document.querySelector(`[data-chat-id="${currentChatId}"]`)?.classList.add('active');
+    
+    document.getElementById('noChatSelected').style.display = 'none';
+    document.getElementById('chatWindow').style.display = 'flex';
+    
+    document.getElementById('chatUserName').textContent = chatData.other_user.display_name;
+    updateChatUserStatus(chatData.other_user.is_online);
+    
+    // Загружаем сообщения
+    await loadMessages(currentChatId);
+    
+    // Присоединяемся к комнате
+    socket.emit('join', { chat_id: currentChatId });
+    
+    scrollToBottom();
+}
+
+// Обновление статуса пользователя в заголовке
+function updateChatUserStatus(isOnline) {
+    const statusEl = document.getElementById('chatUserStatus');
+    statusEl.textContent = isOnline ? 'Онлайн' : 'Офлайн';
+    statusEl.className = 'chat-user-status ' + (isOnline ? 'online' : 'offline');
+}
+
+// Загрузка сообщений
+async function loadMessages(chatId) {
+    try {
+        const response = await fetch(`/api/messages/${chatId}`);
+        const messages = await response.json();
+        
+        const container = document.getElementById('messagesContainer');
+        container.innerHTML = '';
+        
+        messages.forEach(msg => {
+            appendMessage(msg);
+        });
+    } catch (error) {
+        console.error('Error loading messages:', error);
+    }
+}
+
+// Добавление сообщения в DOM
+function appendMessage(msg) {
+    const container = document.getElementById('messagesContainer');
+    const isOwn = msg.sender_id === {{ current_user.id }};
+    
+    const div = document.createElement('div');
+    div.className = `message ${isOwn ? 'message-own' : 'message-other'}`;
+    
+    const timeStr = new Date(msg.sent_at).toLocaleTimeString('ru-RU', {hour: '2-digit', minute:'2-digit'});
+    
+    div.innerHTML = `
+        <div class="message-bubble">
+            <div class="message-text">${escapeHtml(msg.text)}</div>
+            <div class="message-meta">
+                <span class="message-time">${timeStr}</span>
+            </div>
+        </div>
+    `;
+    
+    container.appendChild(div);
+}
+
+// Экранирование HTML
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
+// Прокрутка вниз
+function scrollToBottom() {
+    const container = document.getElementById('messagesContainer');
+    container.scrollTop = container.scrollHeight;
+}
+
+// Создание нового чата
+document.getElementById('createChatBtn').addEventListener('click', async () => {
+    const email = document.getElementById('newChatEmail').value.trim();
+    
+    if (!email) {
+        alert('Введите email собеседника');
+        return;
+    }
+    
+    try {
+        const response = await fetch('/api/chats/create', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email })
+        });
+        
+        const data = await response.json();
+        
+        if (response.ok) {
+            document.getElementById('newChatEmail').value = '';
+            await loadChats();
+            selectChat(data);
+        } else {
+            alert(data.error || 'Ошибка создания чата');
+        }
+    } catch (error) {
+        console.error('Error creating chat:', error);
+        alert('Ошибка создания чата');
+    }
+});
+
+// Отправка сообщения
+document.getElementById('messageForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    
+    const input = document.getElementById('messageInput');
+    const text = input.value.trim();
+    
+    if (!text || !currentChatId) return;
+    
+    socket.emit('send_message', {
+        chat_id: currentChatId,
+        text: text
+    });
+    
+    input.value = '';
+    socket.emit('typing', { chat_id: currentChatId, is_typing: false });
+});
+
+// Индикатор печати
+document.getElementById('messageInput').addEventListener('input', () => {
+    if (!currentChatId) return;
+    
+    socket.emit('typing', { chat_id: currentChatId, is_typing: true });
+    
+    clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(() => {
+        socket.emit('typing', { chat_id: currentChatId, is_typing: false });
+    }, 1000);
+});
+
+// Выход
+document.getElementById('logoutBtn').addEventListener('click', () => {
+    window.location.href = '/auth/logout';
+});
+
+// Инициализация
+document.addEventListener('DOMContentLoaded', () => {
+    connectSocket();
+    loadChats();
+});
+</script>
+{% endblock %}
